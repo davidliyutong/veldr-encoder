@@ -19,12 +19,18 @@ jobs:
           - platform: linux-arm64
             arch: arm64
             runner: ubuntu-24.04-arm
+          - platform: linux-amd64-musl
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux-arm64-musl
+            arch: arm64
+            runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: ./build.sh
         env:
-          FFMPEG_PLATFORMS: linux/${{ matrix.arch }}
+          FFMPEG_PLATFORMS: ${{ matrix.platform }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: veldr-encoder-${{ matrix.platform }}

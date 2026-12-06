@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Builds the video encoder for Linux machines (encoder.c on a minimal LGPL
-# FFmpeg with NVENC, VA-API, and libvpx), linked statically except for glibc
-# 2.28 (AlmaLinux 8). Writes dist/release/veldr-encoder-linux-<arch>.tar.gz.
+# FFmpeg with NVENC, VA-API, and libvpx), linked statically except for the C
+# library, which stays shared so that the VA-API drivers of the machine can
+# be loaded: glibc 2.28 (AlmaLinux 8) for linux-<arch>, musl 1.2.5 (Alpine
+# 3.22) for linux-<arch>-musl, where NVIDIA's driver does not run and NVENC
+# is never there. Writes dist/release/veldr-encoder-<platform>.tar.gz.
+#
+#   FFMPEG_PLATFORMS="linux-amd64 linux-arm64-musl" ./build.sh   (default: all four)
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -20,12 +25,14 @@ MESON_SHA256=930bc7542cbd9f57009e182fd014eba48cf1a0180a7b9006d2d32d8f168d8b02
 
 image() {
   case $1 in
-    linux/amd64) echo almalinux:8@sha256:1965cb10f9c392766b2d544d3c1b997eb008d0e413c808e6a20086e87c802a80 ;;
-    linux/arm64) echo almalinux:8@sha256:29fdedeed8a6707558c9e03b5d3e8f09eac5307cdd0811218d7d55a2cc9ae522 ;;
+    linux-amd64) echo almalinux:8@sha256:1965cb10f9c392766b2d544d3c1b997eb008d0e413c808e6a20086e87c802a80 ;;
+    linux-arm64) echo almalinux:8@sha256:29fdedeed8a6707558c9e03b5d3e8f09eac5307cdd0811218d7d55a2cc9ae522 ;;
+    linux-amd64-musl) echo alpine:3.22@sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63 ;;
+    linux-arm64-musl) echo alpine:3.22@sha256:e233f2058b0628266762f745a2c17e623b418e0090f47d223909d1f9a7d4367e ;;
     *) echo "no build image for $1" >&2; exit 1 ;;
   esac
 }
-PLATFORMS=${FFMPEG_PLATFORMS:-linux/amd64 linux/arm64}
+PLATFORMS=${FFMPEG_PLATFORMS:-linux-amd64 linux-arm64 linux-amd64-musl linux-arm64-musl}
 
 sha256_cmd() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
@@ -44,22 +51,33 @@ fetch "https://github.com/intel/libva/releases/download/$LIBVA/libva-$LIBVA.tar.
 fetch "https://dri.freedesktop.org/libdrm/libdrm-$LIBDRM.tar.xz" "libdrm-$LIBDRM.tar.xz" "$LIBDRM_SHA256"
 fetch "https://files.pythonhosted.org/packages/py3/m/meson/meson-$MESON-py3-none-any.whl" "meson-$MESON-py3-none-any.whl" "$MESON_SHA256"
 
-for p in $PLATFORMS; do
-  plat=${p/\//-}
+for plat in $PLATFORMS; do
+  arch=${plat#linux-}
+  arch=${arch%-musl}
+  libc=glibc
+  [[ $plat == *-musl ]] && libc=musl
   out=dist/ffmpeg/$plat
   build=dist/ffmpeg/build-$plat
-  img=$(image "$p")
+  img=$(image "$plat")
   mkdir -p "$out" "$build"
-  docker run --rm --platform "$p" -v "$PWD/$src:/src:ro" -v "$PWD/encoder.c:/encoder.c:ro" \
+  # Alpine has no bash until it is added.
+  docker run --rm --platform "linux/$arch" -v "$PWD/$src:/src:ro" -v "$PWD/encoder.c:/encoder.c:ro" \
     -v "$PWD/$build:/b" -v "$PWD/$out:/out" \
     -e FFMPEG="$FFMPEG" -e NVHEADERS="$NVHEADERS" -e LIBVPX="$LIBVPX" -e LIBVA="$LIBVA" -e LIBDRM="$LIBDRM" -e MESON="$MESON" \
-    -e RECIPE="$(sha256_cmd "$0" | cut -c1-12)" \
-    "$img" bash -euo pipefail -c '
-    dnf -y -q install dnf-plugins-core >/dev/null && dnf config-manager --set-enabled powertools
-    dnf -y -q install gcc gcc-c++ make diffutils pkgconf-pkg-config xz bzip2 perl nasm python3.11 python3.11-pip ninja-build libatomic-static >/dev/null
-    python3.11 -m pip install -q --no-index /src/meson-$MESON-py3-none-any.whl
-    triplet=$(uname -m)-linux-gnu
-    drivers=/usr/lib/$triplet/dri:/usr/lib64/dri:/usr/lib/dri
+    -e LIBC="$libc" -e RECIPE="$(sha256_cmd "$0" | cut -c1-12)" -e SCRIPT="$(cat <<'SCRIPT'
+    if [[ $LIBC == musl ]]; then
+      apk add -q --no-cache gcc g++ make diffutils pkgconf xz bzip2 perl python3 py3-pip samurai linux-headers >/dev/null
+      [[ $(uname -m) == x86_64 ]] && apk add -q --no-cache nasm >/dev/null
+      python3 -m pip install -q --no-index --break-system-packages /src/meson-$MESON-py3-none-any.whl
+      # Where musl distributions keep the VA-API drivers.
+      drivers=/usr/lib/dri
+    else
+      dnf -y -q install dnf-plugins-core >/dev/null && dnf config-manager --set-enabled powertools
+      dnf -y -q install gcc gcc-c++ make diffutils pkgconf-pkg-config xz bzip2 perl nasm python3.11 python3.11-pip ninja-build libatomic-static >/dev/null
+      python3.11 -m pip install -q --no-index /src/meson-$MESON-py3-none-any.whl
+      triplet=$(uname -m)-linux-gnu
+      drivers=/usr/lib/$triplet/dri:/usr/lib64/dri:/usr/lib/dri
+    fi
     export PKG_CONFIG_PATH=/b/deps/lib/pkgconfig
     cd /b
     stamp=$RECIPE
@@ -104,9 +122,18 @@ for p in $PLATFORMS; do
     for e in h264_nvenc h264_vaapi libvpx; do
       /out/ffmpeg -hide_banner -encoders 2>/dev/null | grep -q " $e " || { echo "$e is missing" >&2; exit 1; }
     done
-    ldd /out/encoder | tee /dev/stderr | grep -vE "linux-vdso|ld-linux|lib(c|m|dl|pthread|rt)\.so" && { echo "unexpected shared libraries" >&2; exit 1; }
+    # The C library alone is shared.
+    if [[ $LIBC == musl ]]; then
+      libs=$(/lib/ld-musl-*.so.1 --list /out/encoder 2>&1)
+    else
+      libs=$(ldd /out/encoder)
+    fi
+    echo "$libs" >&2
+    echo "$libs" | grep -vE "linux-vdso|ld-linux|ld-musl|libc\.musl|lib(c|m|dl|pthread|rt)\.so" && { echo "unexpected shared libraries" >&2; exit 1; }
     true
-  '
+SCRIPT
+)" \
+    "$img" sh -c 'command -v bash >/dev/null || apk add -q --no-cache bash >/dev/null; exec bash -euo pipefail -c "$SCRIPT"'
   pkg=dist/pkg-$plat
   rm -rf "$pkg" && mkdir -p "$pkg"
   cp "$out/encoder" "$pkg/encoder"

@@ -1,6 +1,9 @@
 # veldr-encoder
 
-Minimal static video encoder for Linux remote program windows in `veldr` (H.264 via NVENC / VA-API, VP8 via libvpx), built against glibc 2.28 (AlmaLinux 8) inside Docker from SHA-256-pinned FFmpeg, libvpx, libva, libdrm, and nv-codec-headers sources.
+Minimal static video encoder for Linux remote program windows in `veldr` (H.264 via NVENC / VA-API, VP8 via libvpx), built inside Docker from SHA-256-pinned FFmpeg, libvpx, libva, libdrm, and nv-codec-headers sources, linked statically except for the C library (shared, so that the machine's VA-API drivers can be loaded):
+
+- `linux-amd64`, `linux-arm64`: glibc 2.28 and later (built on AlmaLinux 8).
+- `linux-amd64-musl`, `linux-arm64-musl`: musl 1.2.5 and later (built on Alpine 3.22), with VA-API drivers from `/usr/lib/dri`. NVIDIA's driver does not run on musl, so these never encode with NVENC.
 
 ## Usage
 
@@ -13,9 +16,9 @@ It opens the first encoder that works for the kinds, in order: for `avc1` NVENC 
 ## Build
 
 ```bash
-./build.sh                            # linux/amd64 and linux/arm64
-FFMPEG_PLATFORMS=linux/amd64 ./build.sh
+./build.sh                                          # all four platforms
+FFMPEG_PLATFORMS="linux-amd64 linux-arm64-musl" ./build.sh
 ```
 
-Release archives are written to `dist/release/veldr-encoder-linux-<arch>.tar.gz` alongside `SHA256SUMS`.
+Release archives are written to `dist/release/veldr-encoder-<platform>.tar.gz` alongside `SHA256SUMS`.
 See [licenses/README.md](licenses/README.md) for third-party component versions and licenses.
