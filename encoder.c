@@ -2,11 +2,12 @@
 // machine side (backend/features/gui/machine/video.ts). It is built with the ffmpeg libraries
 // by build.sh (https://github.com/davidliyutong/veldr-encoder) and pushed to machines by the hub.
 //
-//   encoder -w W -h H -kinds avc1,vp8 [-quality Q]
+//   encoder -w W -h H -kinds avc1,vp8 [-quality Q] [-device /dev/dri/renderDN]
 //
 // It opens the first encoder that works for the kinds, in order (avc1:
-// h264_nvenc, then h264_vaapi on the first render node that takes it; vp8:
-// libvpx) and writes one line to stdout:
+// h264_nvenc, then h264_vaapi on the render node -device names, else on
+// the first render node that takes it; vp8: libvpx) and writes one line to
+// stdout:
 //
 //   ok <encoder> <coded width> <coded height>
 //
@@ -119,41 +120,70 @@ static AVCodecContext *open_encoder(const char *name, int w, int h, int quality)
   return c;
 }
 
-// open_vaapi opens h264_vaapi on the first render node whose driver can
-// encode H.264.
-static AVCodecContext *open_vaapi(int w, int h, int quality) {
-  if (!avcodec_find_encoder_by_name("h264_vaapi")) return NULL;
-  for (int n = 0; n < 8; n++) {
-    char path[32];
-    snprintf(path, sizeof path, "/dev/dri/renderD%d", 128 + n);
-    if (access(path, R_OK | W_OK) != 0) continue;
-    AVBufferRef *dev = NULL;
-    if (av_hwdevice_ctx_create(&dev, AV_HWDEVICE_TYPE_VAAPI, path, NULL, 0) < 0) continue;
-    hw_frames = av_hwframe_ctx_alloc(dev);
-    av_buffer_unref(&dev);
-    if (!hw_frames) continue;
-    AVHWFramesContext *fc = (AVHWFramesContext *)hw_frames->data;
-    fc->format = AV_PIX_FMT_VAAPI;
-    fc->sw_format = AV_PIX_FMT_NV12;
-    fc->width = (w + 1) & ~1;
-    fc->height = (h + 1) & ~1;
-    fc->initial_pool_size = 4;
-    AVCodecContext *c = NULL;
-    if (av_hwframe_ctx_init(hw_frames) == 0) c = open_encoder("h264_vaapi", w, h, quality);
-    if (c) return c;
-    av_buffer_unref(&hw_frames);
+// render_node is the minor of a render node's path (/dev/dri/renderD128
+// to renderD255), or -1 for anything else.
+static int render_node(const char *path) {
+  const char *prefix = "/dev/dri/renderD";
+  size_t n = strlen(prefix);
+  if (strncmp(path, prefix, n) != 0) return -1;
+  const char *d = path + n;
+  if (strlen(d) != 3) return -1;
+  int minor = 0;
+  for (; *d; d++) {
+    if (*d < '0' || *d > '9') return -1;
+    minor = minor * 10 + (*d - '0');
   }
-  return NULL;
+  return minor >= 128 && minor <= 255 ? minor : -1;
+}
+
+// vaapi_on opens h264_vaapi on render node minor, or returns NULL.
+static AVCodecContext *vaapi_on(int minor, int w, int h, int quality) {
+  char path[32];
+  snprintf(path, sizeof path, "/dev/dri/renderD%d", minor);
+  if (access(path, R_OK | W_OK) != 0) return NULL;
+  AVBufferRef *dev = NULL;
+  if (av_hwdevice_ctx_create(&dev, AV_HWDEVICE_TYPE_VAAPI, path, NULL, 0) < 0) return NULL;
+  hw_frames = av_hwframe_ctx_alloc(dev);
+  av_buffer_unref(&dev);
+  if (!hw_frames) return NULL;
+  AVHWFramesContext *fc = (AVHWFramesContext *)hw_frames->data;
+  fc->format = AV_PIX_FMT_VAAPI;
+  fc->sw_format = AV_PIX_FMT_NV12;
+  fc->width = (w + 1) & ~1;
+  fc->height = (h + 1) & ~1;
+  fc->initial_pool_size = 4;
+  AVCodecContext *c = NULL;
+  if (av_hwframe_ctx_init(hw_frames) == 0) c = open_encoder("h264_vaapi", w, h, quality);
+  if (!c) av_buffer_unref(&hw_frames);
+  return c;
+}
+
+// open_vaapi opens h264_vaapi on render node first (the GPU the program
+// windows are drawn with; -1: none), else on the first render node whose
+// driver can encode H.264.
+static AVCodecContext *open_vaapi(int first, int w, int h, int quality) {
+  if (!avcodec_find_encoder_by_name("h264_vaapi")) return NULL;
+  AVCodecContext *c = first >= 0 ? vaapi_on(first, w, h, quality) : NULL;
+  for (int n = 0; n < 8 && !c; n++)
+    if (128 + n != first) c = vaapi_on(128 + n, w, h, quality);
+  return c;
 }
 
 int main(int argc, char **argv) {
-  int w = 0, h = 0, quality = 0;
+  int w = 0, h = 0, quality = 0, device = -1;
   const char *kinds = "avc1";
   for (int i = 1; i + 1 < argc; i += 2) {
     if (!strcmp(argv[i], "-w")) w = atoi(argv[i + 1]);
     else if (!strcmp(argv[i], "-h")) h = atoi(argv[i + 1]);
     else if (!strcmp(argv[i], "-kinds")) kinds = argv[i + 1];
     else if (!strcmp(argv[i], "-quality")) quality = atoi(argv[i + 1]);
+    else if (!strcmp(argv[i], "-device")) {
+      device = render_node(argv[i + 1]);
+      if (device < 0) {
+        printf("error bad device %.64s\n", argv[i + 1]);
+        return 2;
+      }
+    }
   }
   if (w < 16 || h < 16 || w > 8192 || h > 8192) {
     printf("error bad size %dx%d\n", w, h);
@@ -172,7 +202,7 @@ int main(int argc, char **argv) {
       c = open_encoder(name, w, h, q);
       if (!c) {
         name = "h264_vaapi";
-        c = open_vaapi(w, h, q);
+        c = open_vaapi(device, w, h, q);
       }
     } else if (!strcmp(k, "vp8")) {
       name = "libvpx";
